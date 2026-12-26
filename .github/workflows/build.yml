@@ -7,32 +7,52 @@ on:
 
 env:
   DEVNAME: "Mac16,10"
-  IPSW_URL: "https://updates.cdn-apple.com/2026FallFCS/c9671975-52db-4fb5-9af2-00217169ba8d/UniversalMac_27.2_26B123_Restore.ipsw"
+  RELEASE_TAG: "firmware-raw-27.2"
 
 jobs:
   firmware:
     runs-on: macos-26
     timeout-minutes: 45
     steps:
-      - name: Install tools
-        run: brew install jq ipsw
-      - name: Clone darwin-vm
-        run: git clone https://github.com/jprx/darwin-vm.git src
-      - name: Prepare firmware from Apple IPSW
+      - name: Clone darwin-vm scripts
+        run: git clone --depth 1 https://github.com/jprx/darwin-vm.git src
+      - name: Download raw firmware extracted from macOS 27.2 IPSW
+        run: |
+          mkdir -p src/firmware
+          gh release download "${{ env.RELEASE_TAG }}" --repo "${{ github.repository }}" \
+            --dir src/firmware --clobber
+          ls -lh src/firmware
+      - name: Patch ramdisk (bash launchd + sysroot + trustcache)
         working-directory: src
         run: |
-          # The Apple CDN supports Range but omits Accept-Ranges on HEAD, which
-          # breaks `ipsw info --remote --list`. We target M4/macOS 27.2 which
-          # contains SPTM/TXM, so bypass that probe.
-          sed -i 's/if check_for_file "sptm.${CHIP_NAME}.release"; then/if true; then/' get_files.sh
-          DEVNAME="${{ env.DEVNAME }}" URL="${{ env.IPSW_URL }}" ./get_files.sh
-      - name: Fix riscv ramdisk permissions
+          set -euxo pipefail
+          ramdisk=firmware/ramdisk.dmg
+          livemount="$(mktemp -d)"
+          hdiutil attach -owners off -mountpoint "$livemount" "$ramdisk"
+          trap 'hdiutil detach "$livemount" || true; rmdir "$livemount" || true' EXIT
+
+          if [[ ! -d "$livemount/System/Library/LaunchDaemons.old" ]]; then
+            mv "$livemount/System/Library/LaunchDaemons" "$livemount/System/Library/LaunchDaemons.old"
+            mkdir "$livemount/System/Library/LaunchDaemons"
+            cp launchdaemons/com.jprx.bash.plist "$livemount/System/Library/LaunchDaemons/"
+            tar xf sysroot/macos_sysroot.tar.gz --directory "$livemount" --strip-components 1
+          fi
+
+          find "$livemount/bin" "$livemount/sbin" -type f -perm +111 -exec codesign -s - {} \; 2>/dev/null || true
+          find "$livemount" -type f -perm +111 \
+            \( -exec codesign -a arm64 -d -vvv {} \; -o -true \) \
+            \( -exec codesign -a arm64e -d -vvv {} \; -o -true \) \
+            \( -exec codesign -a arm64e.x1 -d -vvv {} \; -o -true \) \
+            2>&1 | grep -i cdhash= | cut -d= -f2- > firmware/all_hashes
+          wc -l firmware/all_hashes
+          ./build_tc.py firmware/all_hashes firmware/ramdisk.tc
+          ls -lh firmware
+      - name: Fix ramdisk ownership to root:wheel
         working-directory: src
         run: |
           printf 'y\n' | ./fix_perms.sh firmware/ramdisk.dmg
           ls -lh firmware
-          cat firmware/info
-      - name: Upload firmware
+      - name: Upload final firmware
         uses: actions/upload-artifact@v4
         with:
           name: firmware-${{ env.DEVNAME }}
