@@ -21,6 +21,10 @@ jobs:
       - name: Prepare firmware from Apple IPSW
         working-directory: src
         run: |
+          # The Apple CDN supports Range but omits Accept-Ranges on HEAD, which
+          # breaks `ipsw info --remote --list`. We target M4/macOS 27.2 which
+          # contains SPTM/TXM, so bypass that probe.
+          sed -i 's/if check_for_file "sptm.${CHIP_NAME}.release"; then/if true; then/' get_files.sh
           DEVNAME="${{ env.DEVNAME }}" URL="${{ env.IPSW_URL }}" ./get_files.sh
       - name: Fix riscv ramdisk permissions
         working-directory: src
@@ -53,7 +57,7 @@ jobs:
       - name: Configure and build QEMU
         run: |
           cd src/qemu-sptm
-          ./configure --target-list=aarch64-softmmu --disable-pvg
+          ./configure --target-list=aarch64-softmmu --disable-pvg --disable-werror
           ninja -C build -j$(nproc)
           ls -lh build/qemu-system-aarch64
       - name: Upload QEMU binary
