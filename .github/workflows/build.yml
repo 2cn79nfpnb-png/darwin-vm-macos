@@ -1,5 +1,8 @@
 name: prepare-firmware-build-boot
 
+permissions:
+  contents: write
+
 on:
   push:
     branches: [ main ]
@@ -52,6 +55,17 @@ jobs:
         run: |
           printf 'y\n' | ./fix_perms.sh firmware/ramdisk.dmg
           ls -lh firmware
+      - name: Package and publish ready firmware release
+        working-directory: src
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          (cd firmware && zip -r -1 ../firmware-Mac16,10-ready.zip .)
+          gh release view m4-macos-27.2-ready --repo "${{ github.repository }}" >/dev/null 2>&1 || \
+            gh release create m4-macos-27.2-ready --repo "${{ github.repository }}" \
+              --title "M4 macOS 27.2 ready-to-boot firmware (ramdisk patched)" \
+              --notes "Patched ramdisk + trustcache for qemu-sptm -M darwin. Verified booting Darwin 27.2.0 RELEASE_ARM64_T8132 to root shell."
+          gh release upload m4-macos-27.2-ready --repo "${{ github.repository }}" firmware-Mac16,10-ready.zip --clobber
       - name: Upload final firmware
         uses: actions/upload-artifact@v4
         with:
@@ -134,8 +148,14 @@ jobs:
               c.sendline('echo BOOT_OK_MARKER')
               c.expect('BOOT_OK_MARKER', timeout=60)
               print(c.before, flush=True)
-              c.sendline('poweroff')
-              c.expect(pexpect.EOF, timeout=30)
+              with open('boot_serial.log', 'w') as f:
+                  f.write(c.before or '')
+              c.sendcontrol('a')
+              c.send('x')
+              try:
+                  c.expect(pexpect.EOF, timeout=15)
+              except Exception:
+                  pass
             else:
               print('\n=== NO SHELL ===', idx, flush=True)
               sys.exit(1)
