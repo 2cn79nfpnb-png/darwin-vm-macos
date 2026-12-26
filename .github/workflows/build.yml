@@ -1,0 +1,120 @@
+name: prepare-firmware-build-boot
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+env:
+  DEVNAME: "Mac16,10"
+  IPSW_URL: "https://updates.cdn-apple.com/2026FallFCS/c9671975-52db-4fb5-9af2-00217169ba8d/UniversalMac_27.2_26B123_Restore.ipsw"
+
+jobs:
+  firmware:
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - name: Install tools
+        run: brew install jq ipsw
+      - name: Clone darwin-vm
+        run: git clone https://github.com/jprx/darwin-vm.git src
+      - name: Prepare firmware from Apple IPSW
+        working-directory: src
+        run: |
+          DEVNAME="${{ env.DEVNAME }}" URL="${{ env.IPSW_URL }}" ./get_files.sh
+      - name: Fix riscv ramdisk permissions
+        working-directory: src
+        run: |
+          printf 'y\n' | ./fix_perms.sh firmware/ramdisk.dmg
+          ls -lh firmware
+          cat firmware/info
+      - name: Upload firmware
+        uses: actions/upload-artifact@v4
+        with:
+          name: firmware-${{ env.DEVNAME }}
+          path: src/firmware
+          retention-days: 7
+          compression-level: 1
+
+  qemu:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Install build deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential ninja-build pkg-config python3 python3-venv \
+            libglib2.0-dev libpixman-1-dev libslirp-dev
+      - name: Clone qemu-sptm
+        run: |
+          git clone https://github.com/jprx/darwin-vm.git src
+          cd src
+          git submodule update --init --depth 1
+      - name: Configure and build QEMU
+        run: |
+          cd src/qemu-sptm
+          ./configure --target-list=aarch64-softmmu --disable-pvg
+          ninja -C build -j$(nproc)
+          ls -lh build/qemu-system-aarch64
+      - name: Upload QEMU binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: qemu-sptm-linux-x86_64
+          path: src/qemu-sptm/build/qemu-system-aarch64
+          retention-days: 7
+          compression-level: 1
+
+  boot:
+    needs: [firmware, qemu]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Download firmware
+        uses: actions/download-artifact@v4
+        with:
+          name: firmware-${{ env.DEVNAME }}
+          path: firmware
+      - name: Download QEMU
+        uses: actions/download-artifact@v4
+        with:
+          name: qemu-sptm-linux-x86_64
+          path: bin
+      - name: Show firmware
+        run: |
+          chmod +x bin/qemu-system-aarch64
+          ls -lh bin firmware
+      - name: Boot real Apple M4 virtual machine
+        run: |
+          python3 -m pip install --user pexpect
+          python3 - <<'PY'
+          import os, sys, pexpect
+          qemu = os.path.abspath('bin/qemu-system-aarch64')
+          args = [qemu, '-M', 'darwin',
+            '-bootkc', 'firmware/bootkc', '-dtree', 'firmware/dtree',
+            '-tc', 'firmware/ramdisk.tc', '-ramdisk', 'firmware/ramdisk.dmg',
+            '-args', 'rd=md0 serial=3 -v -noprogress wdt=-1 wlan-olyhal-abort',
+            '-nographic', '-serial', 'mon:stdio', '-m', '8G']
+          if os.path.exists('firmware/sptm'):
+            args += ['-sptm', 'firmware/sptm', '-txm', 'firmware/txm']
+          print('RUN:', ' '.join(args), flush=True)
+          c = pexpect.spawn(args[0], args[1:], timeout=600, encoding='utf-8', codec_errors='ignore')
+          c.logfile = sys.stdout
+          try:
+            idx = c.expect([r'bash-3\.2#', pexpect.EOF, pexpect.TIMEOUT], timeout=600)
+            if idx == 0:
+              print('\n=== ROOT SHELL REACHED ===', flush=True)
+              c.sendline('uname -v')
+              c.sendline('whoami')
+              c.sendline('uname -m')
+              c.sendline('ls /')
+              c.sendline('echo BOOT_OK_MARKER')
+              c.expect('BOOT_OK_MARKER', timeout=60)
+              print(c.before, flush=True)
+              c.sendline('poweroff')
+              c.expect(pexpect.EOF, timeout=30)
+            else:
+              print('\n=== NO SHELL ===', idx, flush=True)
+              sys.exit(1)
+          finally:
+            c.close(force=True)
+          PY
